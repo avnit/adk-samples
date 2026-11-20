@@ -21,20 +21,25 @@ import dataclasses
 import datetime as dt
 import hashlib
 import json
+import re
 from typing import Any
 from unittest import mock
 
 import pytest
 from ambient_quality_agent.tools.evaluation.models import MetricType
-from ambient_quality_agent.tools.ingestion.base import BaseFetcher
+from ambient_quality_agent.tools.ingestion.base import (
+    JOIN_BACK_MARGIN_DAYS,
+    BaseFetcher,
+)
 from ambient_quality_agent.tools.ingestion.cloud_ops_fetcher import (
     CloudOpsFetcher,
     _decode_spans,
 )
+from ambient_quality_agent.tools.telemetry.schema import load_required_schema
 from ambient_quality_agent.tools.trajectories.models import IngestStatus
 from google.cloud import bigquery
 
-from .conftest import FakeTrajectoryRecorder
+from .conftest import FakeTrajectoryRecorder, build_trajectory_file_store
 
 _PROJECT = "test-project"
 _DATASET = "trace_spans_linked"
@@ -102,11 +107,25 @@ def _turn_spans(user: str = "hi", model: str = "hello") -> list[dict[str, Any]]:
     ]
 
 
+def _make_time(day: int, hour: int, minute: int = 0) -> dt.datetime:
+    return dt.datetime(2026, 1, day, hour, minute, tzinfo=dt.UTC)
+
+
+_TRACE_9_LOG_WINDOWS = [
+    {
+        "trace_ids": ["trace-9"],
+        "start_time": _make_time(1, 12),
+        "end_time": _make_time(1, 12, 5),
+    }
+]
+
+
 def _make_fetcher(
     client: mock.MagicMock,
     log_fetcher: Any | None = None,
     recorder: Any | None = None,
     selector_sql: str = "",
+    trajectory_file_store: Any | None = None,
 ) -> CloudOpsFetcher:
     # The fetcher builds its own LogFetcher; patch the class so it uses the
     # fake instead of hitting Cloud Logging.
@@ -127,6 +146,7 @@ def _make_fetcher(
             table=_TABLE,
             location=_LOCATION,
             recorder=recorder,
+            trajectory_file_store=trajectory_file_store,
             selector_sql=selector_sql,
         )
 
@@ -136,14 +156,12 @@ class _FakeLogFetcher:
 
     def __init__(self, entries: dict[str, list[Any]] | None = None) -> None:
         self._entries = entries or {}
-        self.requested: list[str] = []
-        self.window: tuple[Any, Any] = (None, None)
+        self.calls: list[tuple[list[str], Any, Any]] = []
 
     def fetch_entries_by_span(
         self, trace_ids: Any, *, start: Any = None, end: Any = None
     ) -> dict[str, list[Any]]:
-        self.requested = list(trace_ids)
-        self.window = (start, end)
+        self.calls.append((list(trace_ids), start, end))
         return self._entries
 
 
@@ -271,6 +289,45 @@ def test_fetch_page_maps_multi_turn_session_row() -> None:
     assert case.agent_data.turns[0].events[0].content.parts[0].text == "hi"
     assert page.next_page_token == "tok-2"
     assert page.is_exhausted is False
+
+
+def test_fetch_page_reads_logs_once_per_log_window_of_the_row() -> None:
+    client = mock.MagicMock()
+    _configure_paging(
+        client,
+        page_rows=[
+            {
+                "session_id": "sess-1",
+                "traces": [
+                    {"trace_id": "t1", "spans": _turn_spans()},
+                    {"trace_id": "t2", "spans": _turn_spans("hi", "hello")},
+                    {"trace_id": "t3", "spans": _turn_spans("bye", "goodbye")},
+                ],
+                "log_windows": [
+                    {
+                        "trace_ids": ["t1", "t2"],
+                        "start_time": _make_time(1, 12),
+                        "end_time": _make_time(1, 12, 50),
+                    },
+                    {
+                        "trace_ids": ["t3"],
+                        "start_time": _make_time(3, 9),
+                        "end_time": _make_time(3, 9, 20),
+                    },
+                ],
+            }
+        ],
+        next_page_token=None,
+    )
+    log_fetcher = _FakeLogFetcher()
+    fetcher = _make_fetcher(client, log_fetcher=log_fetcher)
+
+    fetcher.fetch_page("job-1", MetricType.MULTI_TURN)
+
+    assert log_fetcher.calls == [
+        (["t1", "t2"], _make_time(1, 12), _make_time(1, 12, 50)),
+        (["t3"], _make_time(3, 9), _make_time(3, 9, 20)),
+    ]
 
 
 def _build_instructed_turn_spans(
@@ -429,7 +486,13 @@ def test_fetch_page_merges_message_content_from_logs() -> None:
     client = mock.MagicMock()
     _configure_paging(
         client,
-        page_rows=[{"trace_id": "trace-9", "spans": _metadata_only_spans()}],
+        page_rows=[
+            {
+                "trace_id": "trace-9",
+                "spans": _metadata_only_spans(),
+                "log_windows": _TRACE_9_LOG_WINDOWS,
+            }
+        ],
         next_page_token=None,
     )
     log_fetcher = _FakeLogFetcher(
@@ -450,8 +513,9 @@ def test_fetch_page_merges_message_content_from_logs() -> None:
 
     page = fetcher.fetch_page("job-1", MetricType.SINGLE_TURN)
 
-    # The trace id was forwarded to the log fetcher.
-    assert log_fetcher.requested == ["trace-9"]
+    assert log_fetcher.calls == [
+        (["trace-9"], _make_time(1, 12), _make_time(1, 12, 5))
+    ]
     events = page.dataset.eval_cases[0].agent_data.turns[0].events
     texts = [e.content.parts[0].text for e in events]
     assert texts == ["from logs", "logged reply"]
@@ -465,7 +529,13 @@ def test_fetch_page_maps_attachments_in_log_label_messages() -> None:
     client = mock.MagicMock()
     _configure_paging(
         client,
-        page_rows=[{"trace_id": "trace-9", "spans": _metadata_only_spans()}],
+        page_rows=[
+            {
+                "trace_id": "trace-9",
+                "spans": _metadata_only_spans(),
+                "log_windows": _TRACE_9_LOG_WINDOWS,
+            }
+        ],
         next_page_token=None,
     )
     messages = [
@@ -517,7 +587,13 @@ def test_fetch_page_joins_a_structured_system_message_from_logs() -> None:
     client = mock.MagicMock()
     _configure_paging(
         client,
-        page_rows=[{"trace_id": "trace-9", "spans": _metadata_only_spans()}],
+        page_rows=[
+            {
+                "trace_id": "trace-9",
+                "spans": _metadata_only_spans(),
+                "log_windows": _TRACE_9_LOG_WINDOWS,
+            }
+        ],
         next_page_token=None,
     )
     log_fetcher = _FakeLogFetcher(
@@ -1001,6 +1077,44 @@ def test_multi_turn_query_takes_the_session_s_latest_revision() -> None:
     )
 
 
+def test_multi_turn_query_reads_logs_one_active_hour_at_a_time() -> None:
+    """A session spread over days is never read from Cloud Logging as one long
+    time range."""
+    client = mock.MagicMock()
+    client.query.return_value.job_id = "job-1"
+    fetcher = _make_fetcher(client)
+
+    fetcher.submit_query(
+        "agent-a", MetricType.MULTI_TURN, _START, _END, limit=5
+    )
+
+    sql = _sql_words(client.query.call_args.args[0])
+    assert (
+        "MIN(s.start_time) AS trace_start, MAX(s.end_time) AS trace_end," in sql
+    )
+    assert (
+        "FROM UNNEST(traces) AS trace "
+        "GROUP BY TIMESTAMP_TRUNC(trace.trace_start, HOUR)" in sql
+    )
+    assert ") AS log_windows FROM Sessions" in sql
+
+
+def test_single_turn_query_reads_logs_over_the_trace_s_own_range() -> None:
+    client = mock.MagicMock()
+    client.query.return_value.job_id = "job-1"
+    fetcher = _make_fetcher(client)
+
+    fetcher.submit_query(
+        "agent-a", MetricType.SINGLE_TURN, _START, _END, limit=5
+    )
+
+    sql = _sql_words(client.query.call_args.args[0])
+    assert (
+        "[STRUCT( [s.trace_id] AS trace_ids, MIN(s.start_time) AS start_time, "
+        "MAX(s.end_time) AS end_time )] AS log_windows" in sql
+    )
+
+
 @pytest.mark.parametrize(
     ("metric_type", "unit_column"),
     [
@@ -1209,6 +1323,29 @@ def test_multi_turn_query_attaches_spans_by_trace_id() -> None:
 
 
 @pytest.mark.parametrize(
+    ("metric_type", "reads"),
+    [(MetricType.MULTI_TURN, 2), (MetricType.SINGLE_TURN, 1)],
+)
+def test_every_join_back_reads_only_the_window_widened_by_the_margin(
+    metric_type: MetricType, reads: int
+) -> None:
+    """An unbounded join back to the table reads its whole history."""
+    fetcher = _make_fetcher(mock.MagicMock())
+    bound = (
+        "WHERE s.start_time BETWEEN"
+        f" TIMESTAMP_SUB(@window_start, INTERVAL {JOIN_BACK_MARGIN_DAYS} DAY)"
+        f" AND TIMESTAMP_ADD(@window_end, INTERVAL {JOIN_BACK_MARGIN_DAYS} DAY)"
+    )
+
+    sql = _sql_words(fetcher._build_ingestion_sql(metric_type))
+    join_backs = sql.split(" JOIN Target")[1:]
+
+    assert len(join_backs) == reads
+    for join_back in join_backs:
+        assert bound in join_back.split(" GROUP BY ")[0]
+
+
+@pytest.mark.parametrize(
     "metric_type", [MetricType.MULTI_TURN, MetricType.SINGLE_TURN]
 )
 def test_query_prunes_the_inline_conversation_from_spans_without_a_session(
@@ -1382,7 +1519,7 @@ def test_a_single_turn_trajectory_reports_the_session_it_belongs_to() -> None:
 
 
 def test_a_row_with_no_conversation_content_is_still_reported() -> None:
-    """The most valuable link on the page: a sampled trajectory the run could
+    """The most valuable link on the page: a sampled trajectory the investigation could
     not use is the one case where "what does this look like?" has no other
     answer."""
     recorder = FakeTrajectoryRecorder()
@@ -1650,3 +1787,144 @@ def test_the_observed_project_owns_the_table_and_the_logs_and_jobs_stay_home() -
     assert fetcher.table_ref == f"agent-project.{_DATASET}.{_TABLE}"
     assert ctor.call_args.kwargs["project"] == _PROJECT
     log_fetcher.assert_called_once_with("agent-project")
+
+
+def test_every_column_the_schema_file_lists_is_read() -> None:
+    """A listed column the queries do not read would refuse tables that
+    ingest fine."""
+    fetcher = _make_fetcher(mock.MagicMock())
+    sql = "\n".join(
+        build(metric_type)
+        for build in (
+            fetcher._build_ingestion_sql,
+            fetcher._build_count_sql,
+            fetcher._build_count_by_agent_sql,
+        )
+        for metric_type in (MetricType.MULTI_TURN, MetricType.SINGLE_TURN)
+    )
+
+    unread = [
+        column.name
+        for column in load_required_schema(CloudOpsFetcher.SCHEMA_FILE)
+        if not re.search(rf"\b{column.name}\b", sql)
+    ]
+
+    assert unread == []
+
+
+# --- trajectory files ---------------------------------------------------------
+
+
+_IMAGE = b"\x89PNG" + bytes(28)
+
+
+def _build_image_turn_spans() -> list[dict[str, Any]]:
+    """Builds one turn whose user message carries an inline image.
+
+    Returns:
+        The agent span and one ``call_llm`` span.
+    """
+    return [
+        _span_struct(
+            "agent-1",
+            "root",
+            "invoke_agent",
+            {"gen_ai.agent.name": "car_service_agent"},
+        ),
+        _span_struct(
+            "llm-1",
+            "agent-1",
+            "call_llm",
+            {
+                "gcp.vertex.agent.llm_request": json.dumps(
+                    {
+                        "contents": [
+                            {
+                                "role": "user",
+                                "parts": [
+                                    {
+                                        "inline_data": {
+                                            "data": base64.b64encode(
+                                                _IMAGE
+                                            ).decode(),
+                                            "mime_type": "image/png",
+                                        }
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                ),
+            },
+        ),
+    ]
+
+
+def _list_image_parts(case: Any) -> list[Any]:
+    return [
+        part
+        for turn in case.agent_data.turns
+        for event in turn.events
+        for part in event.content.parts
+    ]
+
+
+def test_map_page_links_trajectory_files_in_the_recorded_and_returned_case(
+    tmp_path: Any,
+) -> None:
+    recorder = FakeTrajectoryRecorder()
+    store, objects = build_trajectory_file_store(tmp_path)
+    fetcher = _make_fetcher(
+        mock.MagicMock(), recorder=recorder, trajectory_file_store=store
+    )
+
+    cases, _ = fetcher._map_page(
+        [{"trace_id": "t1", "spans": _build_image_turn_spans()}],
+        MetricType.SINGLE_TURN,
+    )
+    fetcher._recorder.flush()
+
+    name = f"aqa-trajectory-files/agent-key/2026-11-10/{hashlib.sha256(_IMAGE).hexdigest()}"
+    for case in (cases[0], recorder.records[0].case):
+        [part] = _list_image_parts(case)
+        assert part.inline_data is None
+        assert part.file_data.file_uri == objects.uri(name)
+    assert objects.read_bytes(name) == _IMAGE
+    assert recorder.records[0].ingest_status is IngestStatus.INGESTED
+
+
+def test_map_page_counts_a_failed_trajectory_file_write_as_partial(
+    tmp_path: Any,
+) -> None:
+    recorder = FakeTrajectoryRecorder()
+    store, _ = build_trajectory_file_store(tmp_path, fail_writes=True)
+    fetcher = _make_fetcher(
+        mock.MagicMock(), recorder=recorder, trajectory_file_store=store
+    )
+
+    cases, _ = fetcher._map_page(
+        [{"trace_id": "t1", "spans": _build_image_turn_spans()}],
+        MetricType.SINGLE_TURN,
+    )
+    fetcher._recorder.flush()
+
+    [part] = _list_image_parts(cases[0])
+    assert part.text.startswith("<attachment: image/png, 32 bytes, sha256:")
+    assert fetcher.counts.partial == 1
+    assert fetcher.counts.ingested == 0
+    assert recorder.records[0].ingest_status is IngestStatus.PARTIAL
+
+
+def test_map_page_without_a_trajectory_file_store_writes_placeholders() -> None:
+    fetcher = _make_fetcher(mock.MagicMock())
+
+    cases, _ = fetcher._map_page(
+        [{"trace_id": "t1", "spans": _build_image_turn_spans()}],
+        MetricType.SINGLE_TURN,
+    )
+
+    [part] = _list_image_parts(cases[0])
+    digest = hashlib.sha256(_IMAGE).hexdigest()[:8]
+    assert part.text == f"<attachment: image/png, 32 bytes, sha256:{digest}>"
+    assert part.inline_data is None
+    assert fetcher.counts.ingested == 1

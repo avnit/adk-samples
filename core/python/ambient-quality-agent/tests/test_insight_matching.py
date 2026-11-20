@@ -288,3 +288,277 @@ def test_the_judge_runs_the_configured_match_model(
     # A thinking level is a Gemini 3 field that earlier models reject outright,
     # and the model here is the operator's choice.
     assert captured["thinking_config"] is None
+
+
+# --------------------------------------------------------------------------- #
+# match_all_candidates                                                         #
+# --------------------------------------------------------------------------- #
+
+
+def build_all_judge(*rounds: list[tuple[int, int]]) -> Any:
+    """Creates a mock all-candidates judge answering one round per call.
+
+    Args:
+        *rounds: Per call, ``(candidate id, match)`` rows to answer with.
+
+    Returns:
+        Callable with recorded `prompts`.
+    """
+    prompts: list[str] = []
+    pending = [list(r) for r in rounds]
+
+    def call(prompt: str) -> str:
+        prompts.append(prompt)
+        rows = pending.pop(0) if pending else []
+        return json.dumps({"matches": [{"id": i, "match": m} for i, m in rows]})
+
+    call.prompts = prompts  # type: ignore[attr-defined]
+    return call
+
+
+def test_every_candidate_is_judged_in_one_call_per_window() -> None:
+    call = build_all_judge([(0, 2), (1, -1)])
+
+    hits = matching.match_all_candidates(
+        ["no tool call", "a new one"], LABELS, model_call=call
+    )
+
+    assert hits == {0: 2, 1: None}
+    (prompt,) = call.prompts
+    assert "c0: no tool call" in prompt and "c1: a new one" in prompt
+    assert all(f"{i}. {label}" in prompt for i, label in enumerate(LABELS))
+
+
+def test_later_windows_are_asked_only_about_the_unmatched() -> None:
+    existing = [f"label {n}" for n in range(5)]
+    call = build_all_judge([(0, 1), (1, -1)], [(0, 0)])
+
+    hits = matching.match_all_candidates(
+        ["first", "second"], existing, model_call=call, window=2
+    )
+
+    # Window 1 (labels 0-1) matched "first"; window 2 (labels 2-3) was asked
+    # only about "second" and matched its label 0, i.e. existing[2].
+    assert hits == {0: 1, 1: 2}
+    assert "c0: first" in call.prompts[0]
+    assert "c0: second" in call.prompts[1] and "first" not in call.prompts[1]
+    assert len(call.prompts) == 2
+
+
+def test_a_failed_window_costs_its_labels_only() -> None:
+    calls = {"n": 0}
+
+    def fail_first_window(prompt: str) -> str:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("503")
+        return json.dumps({"matches": [{"id": 0, "match": 0}]})
+
+    hits = matching.match_all_candidates(
+        ["x"], ["a", "b", "c", "d"], model_call=fail_first_window, window=2
+    )
+
+    assert hits == {0: 2}
+
+
+def test_no_window_answering_raises_rather_than_minting() -> None:
+    def fail_every_call(prompt: str) -> str:
+        raise RuntimeError("503")
+
+    with pytest.raises(matching.MatchUnavailable):
+        matching.match_all_candidates(["x"], LABELS, model_call=fail_every_call)
+
+
+def test_bad_ids_and_out_of_range_matches_are_ignored() -> None:
+    def return_malformed_rows(prompt: str) -> str:
+        return json.dumps(
+            {
+                "matches": [
+                    {"id": 7, "match": 0},
+                    {"id": 0, "match": 99},
+                    {"id": 1, "match": "two"},
+                    "garbage",
+                ]
+            }
+        )
+
+    hits = matching.match_all_candidates(
+        ["a", "b"], LABELS, model_call=return_malformed_rows
+    )
+
+    assert hits == {0: None, 1: None}
+
+
+def test_boolean_ids_and_matches_are_not_read_as_indices() -> None:
+    def return_booleans(prompt: str) -> str:
+        return json.dumps(
+            {"matches": [{"id": False, "match": 0}, {"id": 1, "match": False}]}
+        )
+
+    hits = matching.match_all_candidates(
+        ["a", "b"], LABELS, model_call=return_booleans
+    )
+
+    assert hits == {0: None, 1: None}
+
+
+def test_an_empty_store_or_no_candidates_asks_nothing() -> None:
+    call = build_all_judge()
+
+    assert matching.match_all_candidates(["x"], [], model_call=call) == {
+        0: None
+    }
+    assert matching.match_all_candidates([], LABELS, model_call=call) == {}
+    assert call.prompts == []
+
+
+def test_the_all_candidates_judge_runs_the_configured_match_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from .conftest import make_config
+
+    captured: dict[str, Any] = {}
+
+    class _FakeModels:
+        def generate_content(
+            self, *, model: str, contents: str, config: Any
+        ) -> Any:
+            del contents
+            captured["model"] = model
+            captured["schema"] = config.response_schema
+            return SimpleNamespace(text='{"matches": []}')
+
+    class _FakeClient:
+        def __init__(self, **kwargs: Any) -> None:
+            self.models = _FakeModels()
+
+    monkeypatch.setattr(
+        "ambient_quality_agent.config.config",
+        make_config(project_id="p", insights_match_model="match-model"),
+    )
+    monkeypatch.setattr("google.genai.Client", _FakeClient)
+
+    assert matching.call_all_match_model("prompt") == '{"matches": []}'
+
+    assert captured["model"] == "match-model"
+    assert "matches" in captured["schema"].properties
+
+
+# --------------------------------------------------------------------------- #
+# match_candidates_by_scope                                                    #
+# --------------------------------------------------------------------------- #
+
+
+def _build_recording_matcher(
+    answers: dict[str, int | None],
+) -> tuple[matching.Matcher, list[tuple[list[str], list[str]]]]:
+    """Create a matcher that resolves each candidate label from `answers` and records calls.
+
+    Args:
+        answers: Mapping of candidate label to its matched index in the scope's
+            existing labels, or `None`. Unlisted labels return `None`.
+
+    Returns:
+        A tuple of `(matcher, calls)`, where `calls` records each
+        `(candidates, existing)` pair passed to `matcher`.
+    """
+    calls: list[tuple[list[str], list[str]]] = []
+
+    def matcher(candidates, existing) -> dict[int, int | None]:
+        calls.append((list(candidates), list(existing)))
+        return {i: answers.get(label) for i, label in enumerate(candidates)}
+
+    return matcher, calls
+
+
+def test_a_candidate_only_sees_labels_of_its_own_scope() -> None:
+    """Two agents can share a symptom with different causes, so another agent's
+    insight is never offered."""
+    matcher, calls = _build_recording_matcher({"made no tool call": 0})
+
+    hits = matching.match_candidates_by_scope(
+        [("sub", "made no tool call"), ("root", "made no tool call")],
+        [
+            ("root", "answered from memory"),
+            ("sub", "made no tool call"),
+            ("root", "made no tool call"),
+        ],
+        matcher,
+    )
+
+    assert sorted(calls) == [
+        (["made no tool call"], ["answered from memory", "made no tool call"]),
+        (["made no tool call"], ["made no tool call"]),
+    ]
+    # Scoped indices map back into the full lists.
+    assert hits == {0: 1, 1: 0}
+
+
+def test_a_scope_with_no_existing_labels_is_new_without_a_call() -> None:
+    matcher, calls = _build_recording_matcher({"a": 0})
+
+    hits = matching.match_candidates_by_scope(
+        [("fresh", "a"), ("root", "a")], [("root", "a")], matcher
+    )
+
+    assert hits == {0: None, 1: 0}
+    assert calls == [(["a"], ["a"])]
+
+
+def test_a_scope_keeps_the_newest_first_order_of_existing() -> None:
+    """The order is the judge's tie-break, so filtering must not reorder it."""
+    matcher, calls = _build_recording_matcher({})
+
+    matching.match_candidates_by_scope(
+        [("root", "c")],
+        [
+            ("root", "newest"),
+            ("sub", "x"),
+            ("root", "older"),
+            ("root", "oldest"),
+        ],
+        matcher,
+    )
+
+    assert calls == [(["c"], ["newest", "older", "oldest"])]
+
+
+def test_one_failed_scope_reports_its_candidates_as_new() -> None:
+    def matcher(candidates, existing) -> dict[int, int | None]:
+        if candidates == ["broken"]:
+            raise matching.MatchUnavailable("judge down")
+        return {0: 0}
+
+    hits = matching.match_candidates_by_scope(
+        [("a", "broken"), ("b", "fine")], [("a", "x"), ("b", "y")], matcher
+    )
+
+    assert hits == {0: None, 1: 1}
+
+
+def test_every_called_scope_failing_raises() -> None:
+    """Same policy as `match_candidates`: answering "all new" against a
+    populated store would duplicate it. A scope never called does not count."""
+
+    def matcher(candidates, existing) -> dict[int, int | None]:
+        raise matching.MatchUnavailable("judge down")
+
+    with pytest.raises(matching.MatchUnavailable, match="judge down"):
+        matching.match_candidates_by_scope(
+            [("a", "1"), ("b", "2"), ("unstored", "3")],
+            [("a", "x"), ("b", "y")],
+            matcher,
+        )
+
+
+def test_an_out_of_scope_answer_from_the_matcher_is_no_match() -> None:
+    """`NO_MATCH` must not wrap around to the oldest insight of the scope."""
+
+    def matcher(candidates, existing) -> dict[int, int | None]:
+        return {0: matching.NO_MATCH, 1: 5}
+
+    hits = matching.match_candidates_by_scope(
+        [("root", "a"), ("root", "b")], [("root", "x"), ("root", "y")], matcher
+    )
+
+    assert hits == {0: None, 1: None}

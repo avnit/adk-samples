@@ -52,11 +52,34 @@ describe("RootCauseRecord", () => {
     expect(screen.getByText("app/agent.py:42-44")).toBeInTheDocument();
     expect(screen.getByText("Make the step mandatory.")).toBeInTheDocument();
 
-    const lines = Array.from(container.querySelectorAll("pre > div")).map(
+    const lines = Array.from(container.querySelectorAll("pre > div > div")).map(
       (d) => d.textContent ?? "",
     );
     expect(lines).toContain("-old line");
     expect(lines).toContain("+new line");
+  });
+
+  it("renders code spans in the summary and the rationale as code", () => {
+    render(
+      <RootCauseRecord
+        record={record({
+          summary: "The `refund_order` step is phrased as a preference.",
+          edits: [
+            {
+              path: "app/agent.py",
+              start_line: 42,
+              end_line: 44,
+              before: "old line",
+              after: "new line",
+              rationale: "Make `REFUND_RULE` mandatory.",
+            },
+          ],
+        })}
+      />,
+    );
+
+    expect(screen.getByText("refund_order").tagName).toBe("CODE");
+    expect(screen.getByText("REFUND_RULE").tagName).toBe("CODE");
   });
 
   it("omits the rationale line when the edit carries none", () => {

@@ -25,6 +25,7 @@ that gets a backend by forgetting to ask for one.
 
 from __future__ import annotations
 
+import types
 from typing import Any
 
 import pytest
@@ -46,9 +47,11 @@ def test_an_unbound_provider_refuses_rather_than_guessing() -> None:
     assert "backends.configure_providers()" in str(raised.value)
 
 
-@pytest.mark.parametrize("name", sorted(backends.PROVIDERS))
+@pytest.mark.parametrize(
+    "name", sorted(set(backends.PROVIDERS) - backends.PIPELINE_PROVIDERS)
+)
 def test_configuring_binds_every_provider(name: str) -> None:
-    """Every provider in `PROVIDERS` is bound.
+    """Every provider in `PROVIDERS` a backend owns is bound.
 
     Parametrized over the list `bind_providers` walks, so a provider added to the tree and
     forgotten in the list is not also forgotten here.
@@ -90,6 +93,16 @@ def test_a_backend_with_an_unknown_provider_is_refused_too() -> None:
         backends.bind_providers(extra)
 
 
+def test_a_backend_binding_a_pipeline_provider_is_refused() -> None:
+    """It would replace a test's fake fetcher or model call on every switch."""
+    with_fetcher = dict(backends.build_deployed_bindings()) | {
+        "telemetry_fetcher": lambda ctx: None
+    }
+
+    with pytest.raises(ValueError, match="telemetry_fetcher"):
+        backends.bind_providers(with_fetcher)
+
+
 def test_overriding_restores_what_was_there_rather_than_the_default() -> None:
     """Each provider gets back what it held on the way in, not the shipped default.
 
@@ -106,6 +119,83 @@ def test_overriding_restores_what_was_there_rather_than_the_default() -> None:
         assert getattr(target.module, target.attribute) is sentinel
     finally:
         setattr(target.module, target.attribute, original)
+
+
+@pytest.mark.parametrize("name", sorted(backends.PIPELINE_PROVIDERS))
+def test_configuring_leaves_the_pipeline_providers_alone(name: str) -> None:
+    """A test's fake fetcher or model call survives a backend switch.
+
+    Telemetry and model calls are the same in both backends, so binding one
+    would only replace whatever the caller had put there.
+    """
+    target = backends.PROVIDERS[name]
+    fake: Any = object()
+    original = getattr(target.module, target.attribute)
+    setattr(target.module, target.attribute, fake)
+    try:
+        with backends.override_providers(standalone=True):
+            assert getattr(target.module, target.attribute) is fake
+    finally:
+        setattr(target.module, target.attribute, original)
+
+
+def test_overriding_bindings_swaps_only_the_named_providers_and_restores_them() -> (
+    None
+):
+    """Given back on an exception too, so a failed offline run leaves nothing bound."""
+    fetcher = backends.PROVIDERS["telemetry_fetcher"]
+    writer = backends.PROVIDERS["insight_writer"]
+    original_fetcher = getattr(fetcher.module, fetcher.attribute)
+    original_writer = getattr(writer.module, writer.attribute)
+    fake: Any = object()
+
+    with (
+        pytest.raises(RuntimeError, match="boom"),
+        backends.override_bindings({"telemetry_fetcher": fake}),
+    ):
+        assert getattr(fetcher.module, fetcher.attribute) is fake
+        assert getattr(writer.module, writer.attribute) is original_writer
+        raise RuntimeError("boom")
+
+    assert getattr(fetcher.module, fetcher.attribute) is original_fetcher
+
+
+def test_overriding_an_unknown_binding_is_refused_before_binding_anything() -> (
+    None
+):
+    fetcher = backends.PROVIDERS["telemetry_fetcher"]
+    original = getattr(fetcher.module, fetcher.attribute)
+
+    with (
+        pytest.raises(ValueError, match="telemetry_fetchr"),
+        backends.override_bindings(
+            {"telemetry_fetcher": object(), "telemetry_fetchr": object()}
+        ),
+    ):
+        pass
+
+    assert getattr(fetcher.module, fetcher.attribute) is original
+
+
+def test_nested_bindings_are_refused_and_leave_the_outer_ones_in_place() -> (
+    None
+):
+    """The inner block would give the outer one's providers back early."""
+    fetcher = backends.PROVIDERS["telemetry_fetcher"]
+    original = getattr(fetcher.module, fetcher.attribute)
+    outer: Any = object()
+
+    with backends.override_bindings({"telemetry_fetcher": outer}):
+        with (
+            pytest.raises(RuntimeError, match="already"),
+            backends.override_bindings({"telemetry_fetcher": object()}),
+        ):
+            pass
+        assert getattr(fetcher.module, fetcher.attribute) is outer
+
+    assert getattr(fetcher.module, fetcher.attribute) is original
+    with backends.override_bindings({"telemetry_fetcher": outer}):
+        pass
 
 
 @pytest.mark.parametrize("name", sorted(backends.PROVIDERS))
@@ -176,3 +266,62 @@ def test_a_standalone_run_keeps_source_snapshots_beside_its_jobs(
 
     assert store is not None
     assert store.uri("a/") == f"{tmp_path / 'source'}/a/"
+
+
+def test_a_deployment_keeps_the_metric_library_in_the_metrics_bucket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ambient_quality_agent.tools.objects import store as objects
+
+    monkeypatch.setenv("AQA_METRICS_GCS_BUCKET", "the-metrics-bucket")
+
+    with backends.override_providers():
+        store = objects.metrics_store_factory()
+
+    assert store is not None
+    assert store.uri("current/") == "gs://the-metrics-bucket/current/"
+
+
+def test_a_deployment_without_a_metrics_bucket_has_no_metrics_store(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ambient_quality_agent.tools.objects import store as objects
+
+    monkeypatch.delenv("AQA_METRICS_GCS_BUCKET", raising=False)
+
+    with backends.override_providers():
+        assert objects.metrics_store_factory() is None
+
+
+def test_a_standalone_run_keeps_the_metric_library_beside_its_jobs(
+    tmp_path: Any,
+) -> None:
+    from ambient_quality_agent.tools.objects import store as objects
+
+    with backends.override_providers(
+        standalone=True, jobs_dir=tmp_path / "job"
+    ):
+        store = objects.metrics_store_factory()
+
+    assert store is not None
+    assert store.uri("current/") == f"{tmp_path / 'metrics'}/current/"
+
+
+def test_the_bigquery_client_runs_its_jobs_where_the_dataset_lives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A job outside the dataset's location fails, so the client takes it."""
+    from ambient_quality_agent import clients
+
+    client = object()
+    calls: list[tuple[str, str]] = []
+
+    def create(project: str, location: str) -> object:
+        calls.append((project, location))
+        return client
+
+    monkeypatch.setattr(clients, "create_bigquery_client", create)
+    cfg = types.SimpleNamespace(project_id="p", aqa_dataset_location="EU")
+
+    assert backends._create_bigquery_client(cfg) is client
+    assert calls == [("p", "EU")]
